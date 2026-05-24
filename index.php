@@ -1,290 +1,296 @@
+<?php
+$responseHtml = '';
+
+if (isset($_FILES['fitnotesFile']) && $_FILES['fitnotesFile']['error'] === UPLOAD_ERR_OK) {
+    
+    // --- 1. CONFIGURATION ---
+    require 'config.php'; // This securely pulls in the key from your hidden file
+    $apiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' . $apiKey;
+
+    // --- 1.5 DATABASE CONNECTION ---
+    $host = '127.0.0.1';
+    $port = '3307';
+    $db   = 'fitnotes_db';
+    $user = 'root';
+    $pass = ''; 
+    $charset = 'utf8mb4';
+
+    $dsn = "mysql:host=$host;port=$port;dbname=$db;charset=$charset";
+    $options = [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ];
+
+    try {
+        $pdo = new PDO($dsn, $user, $pass, $options);
+    } catch (\PDOException $e) {
+        die('<div style="color:red; text-align:center;">Database connection failed: ' . $e->getMessage() . '</div>');
+    }
+
+    // --- 2. DATA PROCESSING & STORAGE ---
+    $tmpFilePath = $_FILES['fitnotesFile']['tmp_name'];
+    $workoutData = [];
+
+    if (($handle = fopen($tmpFilePath, 'r')) !== false) {
+        fgetcsv($handle, 1000, ','); // Skip header
+        
+        // Prepare the SQL insert statement outside the loop for efficiency
+        $stmt = $pdo->prepare("INSERT INTO workouts (workout_date, exercise_name, category, weight, reps) VALUES (?, ?, ?, ?, ?)");
+
+    while (($row = fgetcsv($handle, 1000, ',')) !== false) {
+            // Check we have enough columns
+            if (count($row) >= 6) { 
+                
+                // 1. Attempt to convert the first column into a timestamp
+                $timestamp = strtotime($row[0]);
+                
+                // 2. THE BULLETPROOF CHECK: 
+                // If it fails to convert, or returns a 1970/negative date, skip the row entirely!
+                if ($timestamp === false || $timestamp <= 0) {
+                    continue; 
+                }
+                
+                // 3. Format the confirmed, valid date
+                $dateFormatted = date('Y-m-d', $timestamp);
+                
+                $workoutData[] = [
+                    'date'     => $dateFormatted,
+                    'exercise' => $row[1],
+                    'category' => $row[2],
+                    'weight'   => $row[3],
+                    'reps'     => $row[5]
+                ];
+                
+                // Execute the insert into the database
+                $stmt->execute([$dateFormatted, $row[1], $row[2], $row[3], $row[5]]);
+            }
+        }
+        fclose($handle);
+    }
+
+    // --- CONVERT ONLY THE LAST 50 SETS FOR THE AI ---
+    // This prevents the infinite loading screen by managing payload size
+    $recentWorkouts = array_slice($workoutData, -50);
+    $workoutJson = json_encode($recentWorkouts);
+
+    // --- 3. GOOGLE GEMINI API CONNECTION ---
+    $systemPrompt = "You are an expert strength and conditioning coach. Analyze the following recent workout data (provided in JSON format) covering exercises, weight, and reps. Provide concise, practical advice for the next training block, focusing on volume progression, consistency, and muscle balance.";
+    
+    $postData = [
+        "contents" => [
+            [
+                "parts" => [
+                    ["text" => $systemPrompt . "\n\nWorkout Data: " . $workoutJson]
+                ]
+            ]
+        ]
+    ];
+
+    $ch = curl_init($apiUrl);
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($postData));
+    
+    // SSL and Timeout Fixes
+    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false); 
+    curl_setopt($ch, CURLOPT_TIMEOUT, 30);           
+
+    $result = curl_exec($ch);
+    
+if(curl_errno($ch)){
+        $responseHtml = '<div style="color:#ef4444; margin-top:20px;">cURL Error: ' . curl_error($ch) . '</div>';
+    } else {
+        $responseArr = json_decode($result, true);
+        if (isset($responseArr['candidates'][0]['content']['parts'][0]['text'])) {
+            $aiText = htmlspecialchars($responseArr['candidates'][0]['content']['parts'][0]['text']);
+            $aiText = nl2br($aiText); 
+            $responseHtml = '<div class="ai-response"><h3>Your AI Fitness Feedback</h3><p>' . $aiText . '</p></div>';
+        } else {
+            $responseHtml = '<div style="color:#ef4444; margin-top:20px;">Error parsing API response. Please try again.</div>';
+        }
+    }
+    curl_close($ch);
+
+  // --- 4. FETCH DATA FOR VISUALISATION ---
+    
+    // First, get every unique exercise you have ever done to populate the dropdown
+    $exercisesStmt = $pdo->query("SELECT DISTINCT exercise_name FROM workouts ORDER BY exercise_name ASC");
+    $allExercises = $exercisesStmt->fetchAll(PDO::FETCH_COLUMN);
+
+    // Set a default exercise, but override it if the user selected something from the dropdown
+    $exerciseToGraph = 'Seated Chest Press'; // The default
+    if (isset($_POST['exerciseSelection'])) {
+        $exerciseToGraph = $_POST['exerciseSelection'];
+    }
+
+    // Now query the data for whichever exercise was chosen
+    $stmt = $pdo->prepare("
+        SELECT workout_date, MAX(weight) as max_weight 
+        FROM workouts 
+        WHERE exercise_name = ? 
+        GROUP BY workout_date 
+        ORDER BY workout_date ASC
+    ");
+    $stmt->execute([$exerciseToGraph]);
+    $chartData = $stmt->fetchAll();
+
+    $dates = [];
+    $weights = [];
+
+    foreach ($chartData as $row) {
+        $dates[] = $row['workout_date'];
+        $weights[] = $row['max_weight'];
+    }
+
+    $datesJson = json_encode($dates);
+    $weightsJson = json_encode($weights);
+} 
+?>
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>FitNotes AI Analyser</title>
     <style>
-        :root {
-            --bg-color: #0f172a;
-            --card-bg: #1e293b;
-            --accent-color: #38bdf8;
-            --text-main: #f8fafc;
-            --text-muted: #94a3b8;
-            --border-color: #334155;
+        body { 
+            font-family: sans-serif; 
+            background-color: #0b1121; 
+            color: #f8fafc; 
+            display: flex; 
+            flex-direction: column; 
+            align-items: center; 
+            margin-top: 50px; 
         }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background-color: var(--bg-color);
-            color: var(--text-main);
-            margin: 0;
-            padding: 2rem 1rem;
-            display: flex;
-            justify-content: center;
+        h1 { color: #38bdf8; text-align: center; margin-bottom: 5px; }
+        .subtitle { text-align: center; color: #94a3b8; margin-bottom: 30px; }
+        .container { 
+            background-color: #1e293b; 
+            padding: 30px; 
+            border-radius: 8px; 
+            max-width: 700px; 
+            width: 100%; 
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3); 
         }
-
-        .container {
-            width: 100%;
-            max-width: 800px;
-        }
-
-        header {
-            text-align: center;
-            margin-bottom: 2.5rem;
-        }
-
-        h1 {
-            font-size: 2.25rem;
-            font-weight: 800;
-            letter-spacing: -0.025em;
-            margin-bottom: 0.5rem;
-            background: linear-gradient(to right, #38bdf8, #818cf8);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-        }
-
-        p.subtitle {
-            color: var(--text-muted);
-            margin: 0;
-            font-size: 1.1rem;
-        }
-
-        .card {
-            background-color: var(--card-bg);
-            border: 1px solid var(--border-color);
-            border-radius: 12px;
-            padding: 2rem;
-            box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
-            margin-bottom: 2rem;
-        }
-
-        /* Instructions Styling */
-        .instructions {
-            background-color: var(--bg-color);
-            border: 1px solid var(--border-color);
-            border-radius: 8px;
-            padding: 1.5rem;
-            margin-bottom: 2rem;
-        }
-
-        .instructions h3 {
-            color: var(--accent-color);
-            margin-top: 0;
-            font-size: 1.1rem;
-            margin-bottom: 0.75rem;
-        }
-
-        .instructions ol {
-            color: var(--text-muted);
-            margin: 0;
-            padding-left: 1.25rem;
+        .instructions { 
+            background-color: #0f172a; 
+            padding: 20px; 
+            border-radius: 8px; 
+            margin-bottom: 20px; 
+            font-size: 0.95em; 
             line-height: 1.6;
         }
-
-        .instructions code {
-            background-color: var(--card-bg);
-            padding: 0.2rem 0.4rem;
-            border-radius: 4px;
-            font-size: 0.9em;
-            color: #e2e8f0;
-        }
-
-        /* Custom File Upload Styling */
-        .upload-form {
-            display: flex;
-            flex-direction: column;
-            gap: 1.5rem;
-            align-items: center;
-        }
-
-        input[type="file"] {
-            background: var(--bg-color);
-            border: 2px dashed var(--border-color);
-            padding: 1.5rem;
+        .instructions h3 { color: #0ea5e9; margin-top: 0; }
+        .upload-form { 
+            display: flex; 
+            flex-direction: column; 
+            gap: 20px; 
+            background-color: #0f172a;
+            padding: 20px;
             border-radius: 8px;
-            width: 100%;
-            box-sizing: border-box;
-            color: var(--text-muted);
-            cursor: pointer;
-            transition: border-color 0.2s ease;
+            border: 1px dashed #334155;
         }
-
-        input[type="file"]:hover {
-            border-color: var(--accent-color);
+        input[type="file"] { color: #cbd5e1; }
+        button { 
+            background-color: #0ea5e9; 
+            color: #0f172a; 
+            border: none; 
+            padding: 15px; 
+            border-radius: 5px; 
+            cursor: pointer; 
+            font-weight: bold; 
+            font-size: 1em;
         }
-
-        button {
-            background-color: var(--accent-color);
-            color: #0f172a;
-            font-weight: 600;
-            border: none;
-            padding: 0.75rem 2rem;
-            border-radius: 6px;
-            font-size: 1rem;
-            cursor: pointer;
-            transition: opacity 0.2s ease;
-            width: 100%;
-            max-width: 300px;
+        button:hover { background-color: #0284c7; color: white; }
+        .ai-response { 
+            margin-top: 25px; 
+            padding: 20px; 
+            background-color: #334155; 
+            border-radius: 8px; 
+            line-height: 1.6;
         }
-
-        button:hover {
-            opacity: 0.9;
-        }
-
-        /* Dashboard Output Styling */
-        .feedback-content {
-            line-height: 1.7;
-            font-size: 1.05rem;
-        }
-
-        .feedback-content h3 {
-            color: var(--accent-color);
-            font-size: 1.4rem;
-            margin-top: 2rem;
-            margin-bottom: 1rem;
-            border-bottom: 1px solid var(--border-color);
-            padding-bottom: 0.5rem;
-        }
-
-        .feedback-content strong {
-            color: #f43f5e;
-        }
-
-        .feedback-content ul {
-            padding-left: 1.25rem;
-            margin-bottom: 1.5rem;
-        }
-
-        .feedback-content li {
-            margin-bottom: 0.5rem;
-            color: #e2e8f0;
-        }
-
-        .error-box {
-            border-left: 4px solid #f43f5e;
-            background-color: rgba(244, 63, 94, 0.1);
-            padding: 1rem;
-            border-radius: 4px;
-            color: #fda4af;
-        }
-
-        pre {
-            background-color: var(--bg-color);
-            padding: 1rem;
-            border-radius: 6px;
-            overflow-x: auto;
-            border: 1px solid var(--border-color);
-            font-size: 0.875rem;
-        }
+        .ai-response h3 { color: #38bdf8; margin-top: 0; }
     </style>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script> 
 </head>
 <body>
-
+    <h1>FitNotes AI Analyser</h1>
+    <p class="subtitle">Upload your workout history for an instant programming review</p>
+    
     <div class="container">
-        <header>
-            <h1>FitNotes AI Analyser</h1>
-            <p class="subtitle">Upload your workout history for an instant programming review</p>
-        </header>
-        
-        <div class="card">
-            <div class="instructions">
-                <h3>How to export your data:</h3>
-                <ol>
-                    <li>Open the <strong>FitNotes</strong> app on your phone.</li>
-                    <li>Tap the <strong>Settings</strong> icon (three dots in the top right).</li>
-                    <li>Select <strong>Spreadsheet / CSV Export</strong>.</li>
-                    <li>Save the <code>.csv</code> file and transfer it to this computer.</li>
-                </ol>
-            </div>
-
-            <form action="index.php" method="POST" enctype="multipart/form-data" class="upload-form">
-                <input type="file" name="fitnotesFile" accept=".csv" required>
-                <button type="submit">Analyse Workout Data</button>
-            </form>
+        <div class="instructions">
+            <h3>How to export your data:</h3>
+            <ol>
+                <li>Open the <strong>FitNotes</strong> app on your phone.</li>
+                <li>Tap the <strong>Settings</strong> icon (three dots in the top right).</li>
+                <li>Select <strong>Spreadsheet / CSV Export</strong>.</li>
+                <li>Save the <code>.csv</code> file and transfer it to this computer.</li>
+            </ol>
         </div>
 
-        <?php
-        if (isset($_FILES['fitnotesFile']) && $_FILES['fitnotesFile']['error'] === UPLOAD_ERR_OK) {
+        <form action="index.php" method="POST" enctype="multipart/form-data" class="upload-form">
+            <input type="file" name="fitnotesFile" accept=".csv" required>
+            <button type="submit">Analyse Workout Data</button>
+        </form>
+
+        <?php if (isset($datesJson) && isset($weightsJson)): ?>
             
-            // --- 1. CONFIGURATION ---
-            // --- 1. CONFIGURATION ---
-            require 'config.php'; // This securely pulls in the key from your hidden file
-            $apiUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' . $apiKey;
+            <form method="POST" action="index.php" style="margin-top: 25px; text-align: center;">
+                <label for="exerciseSelection" style="color: #94a3b8; margin-right: 10px;">Select Exercise to Graph:</label>
+                <select name="exerciseSelection" id="exerciseSelection" onchange="this.form.submit()" style="padding: 10px; border-radius: 5px; background-color: #0f172a; color: white; border: 1px solid #334155;">
+                    <?php foreach ($allExercises as $ex): ?>
+                        <option value="<?php echo htmlspecialchars($ex); ?>" <?php if ($ex === $exerciseToGraph) echo 'selected'; ?>>
+                            <?php echo htmlspecialchars($ex); ?>
+                        </option>
+                    <?php endforeach; ?>
+                </select>
+            </form>
+
+            <div style="background-color: #334155; padding: 20px; border-radius: 8px; margin-top: 15px;">
+                <canvas id="progressChart"></canvas>
+            </div>
             
-            // --- 2. DATA PROCESSING ---
-            $tmpFilePath = $_FILES['fitnotesFile']['tmp_name'];
-            $workoutData = [];
+        <?php endif; ?>
 
-            if (($handle = fopen($tmpFilePath, 'r')) !== false) {
-                fgetcsv($handle, 1000, ','); // Skip header
-                while (($row = fgetcsv($handle, 1000, ',')) !== false) {
-                    if (count($row) >= 6) {
-                        $workoutData[] = [
-                            'date'     => $row[0],
-                            'exercise' => $row[1],
-                            'category' => $row[2],
-                            'weight'   => $row[3],
-                            'reps'     => $row[5]
-                        ];
-                    }
-                }
-                fclose($handle);
-            }
-            
-            $workoutJson = json_encode($workoutData);
-
-            // --- 3. THE AI PROMPT ---
-            $systemPrompt = "You are an expert fitness coach. Analyse the following workout data exported from FitNotes. Look for trends in volume progression, consistency, and potential muscle imbalances. Provide practical, concise advice for the user's next training block based on this data. Format your response cleanly using markdown headings and bullet points. Here is the workout data: " . $workoutJson;
-
-            // --- 4. API CONNECTION ---
-            $requestData = [
-                "contents" => [
-                    [
-                        "parts" => [
-                            ["text" => $systemPrompt]
-                        ]
-                    ]
-                ]
-            ];
-            
-            $jsonPayload = json_encode($requestData);
-
-            $ch = curl_init($apiUrl);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $jsonPayload);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false); 
-
-            $apiResponse = curl_exec($ch);
-            curl_close($ch);
-
-            // --- 5. DISPLAY RESULTS ---
-            $responseData = json_decode($apiResponse, true);
-
-            echo '<div class="card">';
-            if (isset($responseData['candidates'][0]['content']['parts'][0]['text'])) {
-                echo "<h2>Your AI Fitness Feedback</h2>";
-                echo "<div class='feedback-content'>";
-                
-                $formattedText = htmlspecialchars($responseData['candidates'][0]['content']['parts'][0]['text']);
-                
-                $formattedText = preg_replace('/### (.*?)\n/', '<h3>$1</h3>', $formattedText);
-                $formattedText = preg_replace('/\*\*(.*?)\*\*/', '<strong>$1</strong>', $formattedText);
-                
-                echo nl2br($formattedText);
-                echo "</div>";
-            } else {
-                echo "<div class='error-box'>";
-                echo "<h3>Error communicating with the API.</h3>";
-                echo "<pre>" . htmlspecialchars($apiResponse) . "</pre>";
-                echo "</div>";
-            }
-            echo '</div>';
-        }
-        ?>
+        <?php echo $responseHtml; ?>
     </div>
 
+    <?php if (isset($datesJson) && isset($weightsJson)): ?>
+    <script>
+        const chartDates = <?php echo $datesJson; ?>;
+        const chartWeights = <?php echo $weightsJson; ?>;
+
+        const ctx = document.getElementById('progressChart').getContext('2d');
+        
+        new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: chartDates,
+                datasets: [{
+                    // ==========================================
+                    // STEP 3: THE DYNAMIC LABEL GOES HERE
+                    // ==========================================
+                    label: 'Max Weight (kg) - <?php echo $exerciseToGraph; ?>', 
+                    data: chartWeights, 
+                    borderColor: '#0ea5e9',
+                    backgroundColor: 'rgba(14, 165, 233, 0.2)',
+                    borderWidth: 2,
+                    pointRadius: 3,
+                    tension: 0.3 
+                }]
+            },
+            options: {
+                responsive: true,
+                scales: {
+                    y: {
+                        beginAtZero: false 
+                    }
+                }
+            }
+        });
+    </script>
+    <?php endif; ?>
 </body>
 </html>
